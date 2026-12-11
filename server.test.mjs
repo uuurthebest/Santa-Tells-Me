@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { Readable } from 'node:stream';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { handler } from './server.mjs';
+import { openStore } from './store.mjs';
+
+const origin = 'https://santa.example';
+
+function client(dispatch) {
+  const cookies = new Map();
+  return async (url, {data, cookie, requestOrigin = origin} = {}) => {
+    const request = Readable.from(data === undefined ? [] : [Buffer.from(JSON.stringify(data))]);
+    Object.assign(request,{url,method:data === undefined ? 'GET' : 'POST',headers:{
+      origin:requestOrigin, host:'santa.example','content-type':'application/json',
+      cookie:cookie ?? [...cookies.values()].filter(record => url.startsWith(record.path + '/')).map(record => record.value).join('; ')
+    }});
+    let status, body;
+    const headers = {};
+    const response = {
+      setHeader: (name,value) => { headers[name.toLowerCase()] = value; },
+      writeHead: (code, values) => {
+        status = code;
+        for (const [name,value] of Object.entries(values)) headers[name.toLowerCase()] = value;
+      },
+      end: value => { body = headers['content-type'].startsWith('application/json') ? JSON.parse(value) : value; }
+    };
+    await dispatch(request,response);
+    if (headers['set-cookie']) {
+      const [value, path] = headers['set-cookie'].split('; ');
+      cookies.set(path + '/' + value.split('=')[0],{path:path.slice(5),value});
+      assert.match(headers['set-cookie'], /HttpOnly; SameSite=Strict; Secure/);
+    }
+    return {status,body,headers};
+  };
+}
+
+function settings(name) {
+  const now = new Date();
+  const year = now.getUTCFullYear() + 1;
+  return {name,budget:'around ¥300',deadline:new Date(Date.UTC(year,11,24)).toISOString(),exchange:year + '-12-26'};
+}
+
+function eventApi(id) {
+  return action => '/e/' + id + '/api/' + action;
+}
+
+test('five separate participants, role isolation, and results through reopen and fresh devices', async () => {
+  const dir = mkdtempSync(join(tmpdir(),'santa-tells-me-test-'));
+  const filename = join(dir,'app.sqlite');
+  let store = openStore(filename);
+  let dispatch = handler(store,{origin,secure:true});
+  const connect = () => client((...args) => dispatch(...args));
+  try {
+    const organizer = connect(), stranger = connect(), organizerPhone = connect();
+    const names = ['小雨','李明','Emma','James','Zoë'];
+    const wishes = names.map((name,index) => ({name,wish:'PRIVATE_WISH_' + index,note:index === 3 ? 'Linen' : ''}));
+    const replies = await organizer('/api/events',{data:settings('Christmas Club')});
+    assert.equal(replies.status,201);
+    const {eventId,access:managerLink} = replies.body;
+    const URL = eventApi(eventId);
+    assert.equal((await organizerPhone(URL('access'),{data:{role:'manager',access:managerLink}})).status,200);
+    assert.equal((await stranger(URL('state'))).body.roster,undefined);
+    assert.equal((await stranger(URL('draw'),{data:{}})).status,403);
+    assert.equal((await organizer(URL('draw'),{data:{}})).status,409);
+    assert.equal((await organizer(URL('close'),{data:{},requestOrigin:'https://other.example'})).status,403);
+    const people = [organizer,...names.slice(1).map(connect)];
+    const credentials = [];
+    for (const [index,person] of people.entries()) {
+      const joined = await person(URL('join'),{data:wishes[index]});
+      assert.equal(joined.status,201);
+      credentials.push(joined.body.access);
+      assert.equal((await person(URL('state'))).body.me.name,names[index]);
+    }
+    assert.equal((await organizer(URL('join'),{data:wishes[0]})).status,409);
+    assert.equal((await people[1](URL('edit'),{data:{...wishes[1],note:'Blue'}})).status,200);
+    assert.equal((await organizer(URL('settings'),{data:settings('December Club')})).status,200);
+    const managed = await organizerPhone(URL('state'));
+    assert.equal(managed.body.manager,true);
+    assert.equal(managed.body.me,null);
+    assert.deepEqual(managed.body.roster.map(person=>person.name),names);
+    assert.ok(managed.body.roster.every(person=>person.submitted === 1));
+    assert.doesNotMatch(JSON.stringify(managed.body),/PRIVATE_WISH|Linen|Blue|recipient/);
+    assert.equal((await organizerPhone(URL('reveal'),{data:{id:managed.body.roster[0].id}})).status,403);
+    assert.equal((await organizerPhone(URL('result'))).status,403);
+    assert.equal((await organizerPhone(URL('access'),{data:{role:'person',access:managerLink}})).status,403);
+    assert.equal((await people[2](URL('access'),{data:{role:'manager',access:credentials[2]}})).status,403);
+
+    assert.equal((await organizer(URL('close'),{data:{}})).status,200);
+    assert.equal((await stranger(URL('join'),{data:wishes[1]})).status,409);
+    const draw = await Promise.all([organizer,organizerPhone].map(person=>person(URL('draw'),{data:{}})));
+    assert.deepEqual(draw.map(item=>item.status).sort(),[200,409]);
+    assert.deepEqual(draw.find(item=>item.status === 200).body,{});
+    assert.equal((await organizer(URL('edit'),{data:wishes[0]})).status,409);
+    assert.equal((await organizer(URL('remove'),{data:{id:managed.body.roster[0].id}})).status,409);
+    assert.equal((await organizerPhone(URL('result'))).status,403);
+
+    const received = [];
+    for (const [index,person] of people.entries()) {
+      assert.equal((await person(URL('result'))).status,409);
+      const match = await person(URL('reveal'),{data:{id:managed.body.roster[(index+1)%5].id}});
+      assert.equal(match.status,200);
+      assert.notEqual(match.body.name,names[index]);
+      const recipient = names.indexOf(match.body.name);
+      assert.equal(match.body.wish,wishes[recipient].wish);
+      assert.equal(match.body.note,recipient === 1 ? 'Blue' : wishes[recipient].note);
+      assert.deepEqual(Object.keys(match.body).sort(),['name','note','wish']);
+      received.push(match.body);
+      assert.deepEqual((await person(URL('reveal'),{data:{}})).body,match.body);
+    }
+    assert.deepEqual(received.map(match=>match.name).sort(),names.slice().sort());
+
+    store.close();
+    store = openStore(filename);
+    dispatch = handler(store,{origin,secure:true});
+    for (const [index,person] of people.entries()) {
+      assert.deepEqual((await person(URL('result'))).body,received[index]);
+      const phone = connect();
+      assert.equal((await phone(URL('access'),{data:{role:'person',access:credentials[index]}})).status,200);
+      assert.deepEqual((await phone(URL('result'))).body,received[index]);
+    }
+
+    const other = await organizer('/api/events',{data:settings('Separate party')});
+    const otherURL = eventApi(other.body.eventId);
+    assert.equal((await stranger(otherURL('access'),{data:{role:'person',access:credentials[0]}})).status,403);
+    assert.equal((await organizerPhone(otherURL('settings'),{data:settings('Wrong event')})).status,403);
+    assert.equal((await organizer(otherURL('result'))).status,403);
+    const guest = connect();
+    const joined = await guest(otherURL('join'),{data:wishes[1]});
+    const guestId = (await organizer(otherURL('state'))).body.roster[0].id;
+    assert.equal((await organizer(otherURL('remove'),{data:{id:guestId}})).status,200);
+    assert.equal((await guest(otherURL('result'))).status,403);
+    assert.equal((await guest(otherURL('access'),{data:{role:'person',access:joined.body.access}})).status,403);
+    assert.equal((await organizer(URL('state'))).body.event.exchange_date.endsWith('-12-26'),true);
+  } finally {
+    store.close();
+    rmSync(dir,{recursive:true,force:true});
+  }
+});
+
+test('exactly two participants swap gifts and a deadline blocks further joins', async () => {
+  const store = openStore(':memory:');
+  const dispatch = handler(store,{origin,secure:true});
+  const admin = client(dispatch), a = client(dispatch), b = client(dispatch);
+  try {
+    const {body:{eventId}} = await admin('/api/events',{data:settings('Pair')});
+    const URL = eventApi(eventId);
+    await a(URL('join'),{data:{name:'小雪',wish:'Scarf'}});
+    await b(URL('join'),{data:{name:'Luke',wish:'Mittens'}});
+    const past = {...settings('Pair'),deadline:new Date(0).toISOString()};
+    assert.equal((await admin(URL('settings'),{data:past})).status,200);
+    assert.equal((await client(dispatch)(URL('join'),{data:{name:'Third',wish:'Book'}})).status,409);
+    assert.equal((await admin(URL('draw'),{data:{}})).status,200);
+    assert.equal((await a(URL('reveal'),{data:{}})).body.name,'Luke');
+    assert.equal((await b(URL('reveal'),{data:{}})).body.name,'小雪');
+  } finally {
+    store.close();
+  }
+});

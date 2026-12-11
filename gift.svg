@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 270">
+<defs><filter id="crayon"><feTurbulence type="fractalNoise" baseFrequency=".65" numOctaves="4" seed="81" result="g"/><feDisplacementMap in="SourceGraphic" in2="g" scale="5" xChannelSelector="R" yChannelSelector="G"/></filter></defs>
+<g filter="url(#crayon)" stroke-linecap="round" stroke-linejoin="round">
+<g fill="none" stroke="#cfab6b" stroke-width="3"><path d="M49 104v21m-10-11 21 2m-17-8 15 14M296 70v28m-13-14 26 1m-21-10 16 18m-1-17-16 16M308 182v20m-11-10 22 1m-16-7 12 14M83 44l1 12m-6-6h12"/></g>
+<path d="M91 122l181 2-11 106-159 2Z" fill="#c9a36d" stroke="#e5d0a5" stroke-width="4"/>
+<path d="m109 203 51-61m-41 84 75-83m17 82 47-60m-15 63 14-17m-147-45 19-21m19 83 80-85m-46 84 77-86" fill="none" stroke="#8e4236" stroke-width="5" opacity=".76"/>
+<path d="m168 124 26 1-1 106-26-1Z" fill="#ad4032" stroke="#80342e" stroke-width="2"/>
+<path d="M85 106q91-8 194-1l-3 33q-94-3-188 1Z" fill="#d7b886" stroke="#e5d0a5" stroke-width="4"/>
+<path d="m168 101 24 1 2 34-27 1Z" fill="#ad4032"/>
+<g fill="none" stroke="#b95040" stroke-width="8"><path d="M179 105Q95 76 117 53t62 52Q200 39 225 56t-46 49Z"/><path d="M177 106q-27-5-44 13t-57 14m105-28q42 13 57 39t54 14"/></g>
+<g fill="none" stroke="#e08a65" stroke-width="2"><path d="M177 100Q109 73 121 55t56 45Q199 45 222 57t-45 43m0 6q-28 0-41 15m50-13q26 10 45 32"/></g>
+</g></svg>
