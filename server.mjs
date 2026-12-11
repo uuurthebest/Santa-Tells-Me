@@ -1,8 +1,8 @@
 import { createServer } from 'node:http';
-import { readFileSync, mkdirSync } from 'node:fs';
-import { dirname, resolve } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { openStore, Problem } from './store.mjs';
+import { connectPool, initialize, openStore, Problem } from './store.mjs';
 
 const publicFiles = {
   '/assets/site.css': ['style.css','text/css'],
@@ -66,7 +66,7 @@ export function handler(store, { origin, secure = false } = {}) {
           '; Max-Age=2592000; HttpOnly; SameSite=Strict' + (secure ? '; Secure' : ''));
       }
       if (method === 'POST' && path === '/api/events') {
-        const {eventId, access, session} = store.create(await json(request));
+        const {eventId, access, session} = await store.create(await json(request));
         issue(eventId,'manager',session);
         return send(201,{eventId,access});
       }
@@ -74,23 +74,23 @@ export function handler(store, { origin, secure = false } = {}) {
       const [,eventId,action] = route;
       const cookies = Object.fromEntries((request.headers.cookie ?? '').split(';').map(value => value.trim().split('=')));
       const keys = { manager: cookies.santa_manager, person: cookies.santa_person };
-      if (method === 'GET' && action === 'state') return send(200,store.read(eventId,keys));
-      if (method === 'GET' && action === 'result') return send(200,store.result(eventId,keys.person));
+      if (method === 'GET' && action === 'state') return send(200,await store.read(eventId,keys));
+      if (method === 'GET' && action === 'result') return send(200,await store.result(eventId,keys.person));
       if (method !== 'POST') throw new Problem(404,'Page not found.');
       const data = await json(request);
       if (action === 'access') {
-        const {role,session} = store.exchange(eventId,data);
+        const {role,session} = await store.exchange(eventId,data);
         issue(eventId,role,session);
         return send(200,{role});
       }
       if (action === 'join') {
-        const {access,session} = store.join(eventId,data,keys.person);
+        const {access,session} = await store.join(eventId,data,keys.person);
         issue(eventId,'person',session);
         return send(201,{access});
       }
-      if (action === 'edit') return send(200,store.edit(eventId,data,keys.person));
-      if (action === 'reveal') return send(200,store.result(eventId,keys.person,true));
-      if (['close','remove','draw','settings'].includes(action)) return send(200,store.manage(eventId,action,data,keys.manager));
+      if (action === 'edit') return send(200,await store.edit(eventId,data,keys.person));
+      if (action === 'reveal') return send(200,await store.result(eventId,keys.person,true));
+      if (['close','remove','draw','settings'].includes(action)) return send(200,await store.manage(eventId,action,data,keys.manager));
       throw new Problem(404,'Page not found.');
     } catch (error) {
       if (!(error instanceof Problem)) console.error('Request failed:', error.code ?? error.name);
@@ -100,11 +100,18 @@ export function handler(store, { origin, secure = false } = {}) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
-  const filename = process.env.DATABASE_PATH ?? './data/santa.sqlite';
-  mkdirSync(dirname(filename), { recursive: true, mode: 0o700 });
-  const origin = process.env.PUBLIC_ORIGIN ? new URL(process.env.PUBLIC_ORIGIN).origin : undefined;
-  const server = createServer({requestTimeout:15000}, handler(openStore(filename), {origin, secure: origin?.startsWith('https:')}));
-  server.listen(Number(process.env.PORT ?? 4173), process.env.HOST ?? '127.0.0.1', () => {
-    console.log('Santa Tells Me listening on port %s', server.address().port);
-  });
+  let pool;
+  try {
+    pool = connectPool(process.env.DATABASE_URL);
+    await initialize(pool);
+    const origin = process.env.PUBLIC_ORIGIN ? new URL(process.env.PUBLIC_ORIGIN).origin : undefined;
+    const server = createServer({requestTimeout:15000}, handler(openStore(pool), {origin, secure: origin?.startsWith('https:')}));
+    server.listen(Number(process.env.PORT ?? 4173), process.env.HOST ?? '127.0.0.1', () => {
+      console.log('Santa Tells Me listening on port %s', server.address().port);
+    });
+  } catch (error) {
+    console.error('Database setup failed (%s). Check DATABASE_URL, TLS and Supabase project status.', error.code ?? error.name);
+    await pool?.end();
+    process.exitCode = 1;
+  }
 }

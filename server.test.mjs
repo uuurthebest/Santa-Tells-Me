@@ -1,13 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { Readable } from 'node:stream';
-import { mkdtempSync, rmSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { handler } from './server.mjs';
-import { openStore } from './store.mjs';
+import { connectPool, initialize, openStore } from './store.mjs';
 
 const origin = 'https://santa.example';
+const testUrl = process.env.TEST_DATABASE_URL;
+const open = () => connectPool(testUrl, {local: process.env.TEST_DATABASE_LOCAL === '1'});
+const skip = testUrl ? false : 'Set TEST_DATABASE_URL to a disposable PostgreSQL database.';
 
 function client(dispatch) {
   const cookies = new Map();
@@ -47,10 +47,10 @@ function eventApi(id) {
   return action => '/e/' + id + '/api/' + action;
 }
 
-test('five separate participants, role isolation, and results through reopen and fresh devices', async () => {
-  const dir = mkdtempSync(join(tmpdir(),'santa-tells-me-test-'));
-  const filename = join(dir,'app.sqlite');
-  let store = openStore(filename);
+test('five separate participants, role isolation, and results through reopen and fresh devices', {skip}, async () => {
+  let pool = open();
+  await initialize(pool);
+  let store = openStore(pool);
   let dispatch = handler(store,{origin,secure:true});
   const connect = () => client((...args) => dispatch(...args));
   try {
@@ -112,8 +112,10 @@ test('five separate participants, role isolation, and results through reopen and
     }
     assert.deepEqual(received.map(match=>match.name).sort(),names.slice().sort());
 
-    store.close();
-    store = openStore(filename);
+    await store.close();
+    pool = open();
+    await initialize(pool);
+    store = openStore(pool);
     dispatch = handler(store,{origin,secure:true});
     for (const [index,person] of people.entries()) {
       assert.deepEqual((await person(URL('result'))).body,received[index]);
@@ -135,13 +137,14 @@ test('five separate participants, role isolation, and results through reopen and
     assert.equal((await guest(otherURL('access'),{data:{role:'person',access:joined.body.access}})).status,403);
     assert.equal((await organizer(URL('state'))).body.event.exchange_date.endsWith('-12-26'),true);
   } finally {
-    store.close();
-    rmSync(dir,{recursive:true,force:true});
+    await store.close();
   }
 });
 
-test('exactly two participants swap gifts and a deadline blocks further joins', async () => {
-  const store = openStore(':memory:');
+test('exactly two participants swap gifts and a deadline blocks further joins', {skip}, async () => {
+  const pool = open();
+  await initialize(pool);
+  const store = openStore(pool);
   const dispatch = handler(store,{origin,secure:true});
   const admin = client(dispatch), a = client(dispatch), b = client(dispatch);
   try {
@@ -156,6 +159,6 @@ test('exactly two participants swap gifts and a deadline blocks further joins', 
     assert.equal((await a(URL('reveal'),{data:{}})).body.name,'Luke');
     assert.equal((await b(URL('reveal'),{data:{}})).body.name,'小雪');
   } finally {
-    store.close();
+    await store.close();
   }
 });

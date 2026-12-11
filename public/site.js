@@ -1,0 +1,296 @@
+const screen = document.querySelector('#screen');
+const notice = document.querySelector('#notice');
+const eventId = location.pathname.split('/')[2];
+const eventPath = '/e/' + eventId;
+const reducedMotion = matchMedia('(prefers-reduced-motion: reduce)');
+const escape = value => String(value ?? '').replace(/[&<>"']/g, char => ({
+  '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+})[char]);
+const button = (text, action, primary = false) =>
+  `<button type="button" class="button ${primary ? 'primary' : ''}" data-action="${action}">${text}</button>`;
+const link = (text, href, primary = false) =>
+  `<a class="button ${primary ? 'primary' : ''}" href="${escape(href)}">${text}</a>`;
+const tree = '<img class="tree" alt="" src="/assets/tree.png" width="715" height="825">';
+const ornament = '<div class="ornament" aria-hidden="true">✧　✦　✧</div>';
+let state;
+let busy = false;
+let pendingPrivateLink = null;
+
+function show(content, theme = 'green') {
+  document.documentElement.dataset.page = theme;
+  screen.innerHTML = content;
+  const heading = screen.querySelector('h1');
+  if (heading) {
+    heading.tabIndex = -1;
+    heading.focus({preventScroll:true});
+  }
+  window.scrollTo(0,0);
+  notice.textContent = '';
+}
+
+async function api(action, data, path = eventPath + '/api/') {
+  const response = await fetch(path + action, data === undefined ? {} : {
+    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)
+  });
+  const value = await response.json();
+  if (!response.ok) throw new Error(value.error);
+  return value;
+}
+
+function privateUrl(role, access) {
+  return location.origin + eventPath + '#access=' + role + '.' + access;
+}
+
+function invitationUrl() {
+  return location.origin + eventPath;
+}
+
+function localDate(date) {
+  const offset = date.getTimezoneOffset() * 60000;
+  return new Date(date.getTime() - offset).toISOString().slice(0,16);
+}
+
+function dateLabel(date) {
+  return new Intl.DateTimeFormat('en', {month:'long', day:'numeric', timeZone:'UTC'}).format(new Date(date));
+}
+
+function details(event) {
+  return `<dl class="event-details">
+    <div><dt>Gift Budget</dt><dd>${escape(event.budget)}</dd></div>
+    <div><dt>Gift Exchange Date</dt><dd>${escape(dateLabel(event.exchange_date))}</dd></div>
+    </dl>`;
+}
+
+function welcome() {
+  show(`<section class="card welcome"><div class="welcome-copy">
+    ${ornament}<h1>Santa <br>Tells Me</h1><p class="slogan">Make a wish. Be someone's Santa.</p>
+    <div class="actions">${link('Create an Event','#create',true)}${link('Join an Event','#join')}</div>
+    </div><div class="tree-wrap" aria-hidden="true"><span class="spark s1">✧</span><span class="spark s2">✷</span>${tree}</div></section>`);
+}
+
+function eventForm(event) {
+  const now = new Date();
+  const year = now.getFullYear() + (now > new Date(now.getFullYear(),11,26,23,59) ? 1 : 0);
+  const sampleDeadline = new Date(year,11,24,20,0);
+  const deadline = event ? new Date(event.deadline) : sampleDeadline > now ? sampleDeadline : new Date(+now + 3600000);
+  show(`<section class="card letter"><div class="letter-heading">${ornament}
+    <h1>${event ? 'Event Settings' : 'Create an Event'}</h1><img class="envelope" src="/assets/envelope.svg" alt=""></div>
+    <form data-form="${event ? 'settings' : 'create'}">
+      <label>Event Name<input name="name" maxlength="80" required value="${escape(event?.name)}"></label>
+      <label>Gift Budget<input name="budget" maxlength="48" required value="${escape(event?.budget ?? 'around ¥300')}"></label>
+      <label>Sign-up Deadline<span class="date-field"><input type="datetime-local" name="deadline" required value="${escape(localDate(deadline))}"></span></label>
+      <label>Gift Exchange Date<span class="date-field"><input type="date" name="exchange" required value="${escape(event?.exchange_date ?? year + '-12-26')}"></span></label>
+      <button class="button primary" type="submit">${event ? 'Save Settings' : 'Create My Event'}</button>
+      ${event ? link('Back to Event','#manage') : ''}
+    </form></section>`);
+}
+
+function joinForm() {
+  show(`<section class="card letter"><div class="letter-heading">${ornament}<h1>Join the Exchange</h1></div>
+    <form data-form="open"><label>Invitation Link<input name="invite" type="url" required placeholder="https://…"></label>
+    <button class="button primary" type="submit">Open Invitation</button></form></section>`);
+}
+
+function wishForm(edit = false) {
+  const own = edit ? state.me : {};
+  show(`<section class="card letter"><div class="letter-heading"><h1>Dear Santa...</h1>
+    <p class="slogan">${escape(state.event.name)}</p><img class="envelope" src="/assets/envelope.svg" alt=""></div>
+    <form data-form="${edit ? 'edit' : 'join'}">
+      <label>Your Name <span aria-hidden="true">*</span><input name="name" placeholder="e.g. Emma or 小雨" maxlength="60" required value="${escape(own.name)}"></label>
+      <label>Christmas Wish <span aria-hidden="true">*</span><textarea name="wish" rows="3" maxlength="500" required>${escape(own.wish)}</textarea></label>
+      <label>A Little Note <small>optional</small><textarea name="note" rows="2" maxlength="500">${escape(own.note)}</textarea></label>
+      <button class="button primary" type="submit">${edit ? 'Save My Wish' : 'Send My Wish'}</button>
+      ${edit ? link('Back to Event',eventPath) : ''}
+    </form></section>`, 'wish');
+}
+
+function keyCard() {
+  const role = pendingPrivateLink.role;
+  show(`<section class="card result">${ornament}<h1>${role === 'person' ? 'Wish sent!' : 'Event created!'}</h1>
+    <p class="slogan">${role === 'person' ? 'Your wish is on its way to the North Pole!' : 'Save your private organizer link.'}</p>
+    ${role === 'person' ? `<p>Signed, <bdi>${escape(state.me.name)}</bdi></p>` : ''}
+    ${details(state.event)}
+    <label class="copy-field">Private ${role === 'person' ? 'Access' : 'Organizer'} Link
+      <input readonly id="private-link" value="${escape(pendingPrivateLink.url)}"></label>
+    <p>Keep this link private. Use it to return from another device.</p>
+    <div class="action-row">${button('Copy Private Link','copy-private',true)}${button('Continue to Event','continue')}</div>
+  </section>`);
+}
+
+function roster(manager = false) {
+  return `<h2>Participants <span>(${state.roster.length})</span></h2>
+    ${state.roster.length ? `<ul class="roster">${state.roster.map(person => `
+      <li><bdi>${escape(person.name)}</bdi><span>Wish sent</span>
+      ${manager && !state.event.drawn ? `<button type="button" data-action="remove" data-id="${escape(person.id)}">Remove</button>` : ''}</li>`).join('')}</ul>`
+      : '<p>No wishes yet.</p>'}`;
+}
+
+function waiting(manager) {
+  const event = state.event;
+  const status = event.drawn ? 'Draw ready' : event.closed ? 'Sign-ups closed · Awaiting the draw' : 'Sign-ups open · Awaiting the draw';
+  show(`<section class="card waiting"><div class="waiting-art">
+    <h1>${manager ? 'Manage the Exchange' : 'Christmas Magic'}</h1><p class="slogan">${escape(event.name)}</p>
+    ${tree}</div><div class="waiting-info">
+    ${!manager ? "<p>Your wish is on its way to the North Pole!</p>" : ''}
+    ${details(event)}<p class="draw-status">${status}</p>${roster(manager)}
+    <div class="action-row">
+      ${manager ? `${button('Copy Invitation','copy-invite')}
+        ${!event.drawn ? link('Event Settings','#settings') : ''}
+        ${!event.closed ? button('Close Sign-ups','close') : ''}
+        ${!event.drawn ? button('Start the Draw','draw',true) : ''}
+        ${state.me ? link('My Santa Page','#mine') : !event.closed ? link('Join as a Participant','#join') : ''}`
+      : `${!event.drawn ? link('Edit My Wish','#edit') : link('Open My Gift','#mine',true)}
+        ${state.manager ? link('Manage Event','#manage') : ''}`}
+    </div></div></section>`);
+}
+
+function drawPage() {
+  show(`<section class="card result"><h1>Draw Your Person</h1>
+    <p class="slogan">Ready to be someone's Santa?</p>
+    <div class="gift-art" aria-hidden="true"><img class="gift-base" src="/assets/gift.svg" alt=""><img class="gift-lid" src="/assets/gift.svg" alt=""></div>
+    ${button('Draw My Person','reveal',true)}
+    ${state.manager ? link('Manage Event','#manage') : ''}</section>`,'wish');
+}
+
+function result(match) {
+  const possessive = /s$/iu.test(match.name) ? '’' : '’s';
+  show(`<section class="card result">${ornament}
+    <h1>You're <bdi>${escape(match.name)}</bdi>${possessive} Santa!</h1>
+    <dl class="wish-details"><dt>Christmas Wish</dt><dd>${escape(match.wish)}</dd>
+      ${match.note ? `<dt>A Little Note</dt><dd>${escape(match.note)}</dd>` : ''}</dl>
+    ${details(state.event)}<p class="secret">Shhh... it's our little secret.</p>
+    ${state.manager ? link('Manage Event','#manage') : ''}
+    </section>`);
+}
+
+async function render() {
+  const hash = location.hash.slice(1);
+  if (!eventId) {
+    if (hash === 'create') eventForm();
+    else if (hash === 'join') joinForm();
+    else welcome();
+    return;
+  }
+  if (hash.startsWith('access=')) {
+    const [role, access] = hash.slice(7).split('.');
+    history.replaceState(null,'',eventPath);
+    await api('access',{role,access});
+    if (role === 'manager') history.replaceState(null,'',eventPath + '#manage');
+  }
+  state = await api('state');
+  const page = location.hash.slice(1);
+  if (pendingPrivateLink) keyCard();
+  else if (state.manager && page === 'settings' && !state.event.drawn) eventForm(state.event);
+  else if (state.manager && (page === 'manage' || (!state.me && page !== 'join'))) waiting(true);
+  else if (state.me && page === 'edit' && !state.event.drawn) wishForm(true);
+  else if (state.me && state.event.drawn && state.me.revealed) result(await api('result'));
+  else if (state.me && state.event.drawn) drawPage();
+  else if (state.me) waiting(false);
+  else if (!state.event.closed) wishForm();
+  else show(`<section class="card result">${ornament}<h1>Sign-ups are closed</h1><p>${escape(state.event.name)}</p>
+    ${details(state.event)}<p>Already joined? Open your private access link.</p></section>`);
+}
+
+async function copy(value) {
+  try {
+    await navigator.clipboard.writeText(value);
+    notice.textContent = 'Link copied.';
+  } catch {
+    notice.replaceChildren();
+    const label = document.createElement('label');
+    label.textContent = 'Copy this link ';
+    const input = document.createElement('input');
+    input.readOnly = true;
+    input.value = value;
+    label.append(input);
+    notice.append(label);
+    input.focus();
+    input.select();
+  }
+}
+
+async function run(action, control) {
+  if (busy) return;
+  busy = true;
+  if (control) control.disabled = true;
+  try {
+    await action();
+  } catch (error) {
+    if (!screen.firstElementChild) show('<section class="card result"><h1>Santa Tells Me</h1></section>');
+    notice.textContent = error.message;
+  } finally {
+    if (control) control.disabled = false;
+    busy = false;
+  }
+}
+
+screen.addEventListener('submit', event => {
+  event.preventDefault();
+  const form = event.target;
+  const data = Object.fromEntries(new FormData(form));
+  const action = form.dataset.form;
+  run(async () => {
+    if (action === 'open') {
+      const url = new URL(data.invite);
+      if (url.origin !== location.origin || !/^\/e\/[a-f0-9]{24}\/?$/.test(url.pathname)) throw new Error('Enter an invitation link for this website.');
+      location.assign(url.pathname.replace(/\/$/,''));
+      return;
+    }
+    if (action === 'create' || action === 'settings') data.deadline = new Date(data.deadline).toISOString();
+    if (action === 'create') {
+      const created = await api('events',data,'/api/');
+      location.assign(location.origin + '/e/' + created.eventId + '#created=' + created.access);
+      return;
+    }
+    const saved = await api(action,data);
+    if (action === 'join') {
+      pendingPrivateLink = {role:'person', url:privateUrl('person',saved.access)};
+      if (!reducedMotion.matches) {
+        form.closest('.letter').querySelector('.envelope').classList.add('seal');
+        await new Promise(resolve => setTimeout(resolve,650));
+      }
+    }
+    history.replaceState(null,'',eventPath + (action === 'settings' ? '#manage' : ''));
+    await render();
+  },event.submitter);
+});
+
+screen.addEventListener('click', event => {
+  const control = event.target.closest('[data-action]');
+  if (!control) return;
+  run(async () => {
+    const action = control.dataset.action;
+    if (action === 'copy-invite') return copy(invitationUrl());
+    if (action === 'copy-private') return copy(pendingPrivateLink.url);
+    if (action === 'continue') {
+      const role = pendingPrivateLink.role;
+      pendingPrivateLink = null;
+      history.replaceState(null,'',eventPath + (role === 'manager' ? '#manage' : '#mine'));
+      return render();
+    }
+    if (action === 'reveal') {
+      const match = await api('reveal',{});
+      if (!reducedMotion.matches) {
+        screen.querySelector('.gift-art').classList.add('opened');
+        await new Promise(resolve => setTimeout(resolve,850));
+      }
+      return result(match);
+    }
+    const prompts = {
+      remove:'Remove this participant and revoke their private link?',
+      close:'Close sign-ups now?',
+      draw:'Start the draw? This locks the participant list and all wishes.'
+    };
+    if (prompts[action] && confirm(prompts[action])) {
+      await api(action,action === 'remove' ? {id:control.dataset.id} : {});
+      await render();
+    }
+  },control);
+});
+
+window.addEventListener('hashchange', () => run(render));
+if (eventId && location.hash.startsWith('#created=')) {
+  pendingPrivateLink = {role:'manager', url:privateUrl('manager',location.hash.slice(9))};
+  history.replaceState(null,'',eventPath + '#manage');
+}
+run(render);

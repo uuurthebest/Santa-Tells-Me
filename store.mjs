@@ -1,4 +1,5 @@
-import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { Pool } from 'pg';
 import { randomBytes, randomInt, createHash } from 'node:crypto';
 
 export class Problem extends Error {
@@ -18,74 +19,75 @@ function field(data, key, label, max, required = true) {
   return value;
 }
 
-export function openStore(filename) {
-  const db = new DatabaseSync(filename);
-  db.exec(`
-    PRAGMA foreign_keys = ON;
-    PRAGMA busy_timeout = 5000;
-    PRAGMA journal_mode = WAL;
-    CREATE TABLE IF NOT EXISTS events (
-      id TEXT PRIMARY KEY, name TEXT NOT NULL, budget TEXT NOT NULL,
-      deadline TEXT NOT NULL, exchange_date TEXT NOT NULL,
-      closed INTEGER NOT NULL DEFAULT 0, drawn INTEGER NOT NULL DEFAULT 0,
-      manager_key TEXT NOT NULL UNIQUE
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS people (
-      event_id TEXT NOT NULL REFERENCES events(id), id TEXT NOT NULL,
-      name TEXT NOT NULL, wish TEXT NOT NULL, note TEXT NOT NULL,
-      access_key TEXT NOT NULL UNIQUE, revealed INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (event_id,id)
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS matches (
-      event_id TEXT NOT NULL, giver TEXT NOT NULL, recipient TEXT NOT NULL,
-      PRIMARY KEY (event_id,giver), UNIQUE (event_id,recipient),
-      CHECK (giver <> recipient),
-      FOREIGN KEY (event_id,giver) REFERENCES people(event_id,id),
-      FOREIGN KEY (event_id,recipient) REFERENCES people(event_id,id)
-    ) STRICT;
-    CREATE TABLE IF NOT EXISTS sessions (
-      key TEXT PRIMARY KEY, event_id TEXT NOT NULL REFERENCES events(id),
-      role TEXT NOT NULL CHECK(role IN ('manager','person')), person_id TEXT,
-      expires INTEGER NOT NULL,
-      FOREIGN KEY(event_id,person_id) REFERENCES people(event_id,id) ON DELETE CASCADE
-    ) STRICT;
-  `);
-  const get = (sql, ...params) => db.prepare(sql).get(...params);
-  const all = (sql, ...params) => db.prepare(sql).all(...params);
-  const run = (sql, ...params) => db.prepare(sql).run(...params);
 
-  function transaction(action) {
-    db.exec('BEGIN IMMEDIATE');
-    try {
-      const result = action();
-      db.exec('COMMIT');
-      return result;
-    } catch (error) {
-      db.exec('ROLLBACK');
-      throw error;
-    }
+const schema = readFileSync(new URL('./schema.sql', import.meta.url), 'utf8');
+
+export function connectPool(connectionString, { local = false } = {}) {
+  if (!connectionString) throw new Error('Set DATABASE_URL to the Supabase PostgreSQL connection string.');
+  const url = new URL(connectionString);
+  if (!['postgresql:', 'postgres:'].includes(url.protocol)) throw new Error('DATABASE_URL must be a PostgreSQL URI.');
+  for (const key of ['sslmode', 'sslrootcert', 'sslcert', 'sslkey', 'ssl', 'uselibpqcompat']) url.searchParams.delete(key);
+  const rootCertificate = process.env.DATABASE_CA_CERT?.replaceAll('\\n', '\n');
+  const pool = new Pool({
+    connectionString: url.toString(),
+    ssl: local ? false : { rejectUnauthorized: true, ...(rootCertificate ? { ca: rootCertificate } : {}) },
+    max: 5, connectionTimeoutMillis: 12000, idleTimeoutMillis: 20000
+  });
+  pool.on('error', error => console.error('Idle database connection lost:', error.code ?? error.name));
+  return pool;
+}
+
+export async function transaction(pool, action, options = '') {
+  const client = await pool.connect();
+  let unusable = false;
+  try {
+    await client.query('BEGIN ' + options);
+    await client.query('SET LOCAL search_path TO santa_private, pg_catalog');
+    const sql = {
+      run: (query, ...params) => client.query(query, params),
+      get: async (query, ...params) => (await client.query(query, params)).rows[0],
+      all: async (query, ...params) => (await client.query(query, params)).rows
+    };
+    const result = await action(sql);
+    await client.query('COMMIT');
+    return result;
+  } catch (error) {
+    try { await client.query('ROLLBACK'); }
+    catch { unusable = true; }
+    throw error;
+  } finally {
+    client.release(unusable);
   }
+}
 
-  function event(eventId) {
-    const record = get('SELECT id,name,budget,deadline,exchange_date,closed,drawn FROM events WHERE id = ?', eventId);
+export async function initialize(pool) {
+  await transaction(pool, async sql => {
+    await sql.run('SELECT pg_advisory_xact_lock(1290929602)');
+    await sql.run(schema);
+  });
+}
+
+export function openStore(pool) {
+  async function event(sql, eventId, lock = false) {
+    const record = await sql.get('SELECT id,name,budget,deadline,exchange_date,closed,drawn FROM events WHERE id=$1' + (lock ? ' FOR UPDATE' : ''), eventId);
     if (!record) throw new Problem(404, 'This event could not be found.');
     return { ...record, closed: !!record.closed || Date.parse(record.deadline) <= Date.now(), drawn: !!record.drawn };
   }
 
-  function session(eventId, role, key) {
+  async function session(sql, eventId, role, key) {
     if (!key || !/^[\w-]{43}$/.test(key)) return null;
-    return get('SELECT person_id FROM sessions WHERE key=? AND event_id=? AND role=? AND expires>?', digest(key), eventId, role, Date.now()) ?? null;
+    return await sql.get('SELECT person_id FROM sessions WHERE key=$1 AND event_id=$2 AND role=$3 AND expires>$4', digest(key), eventId, role, Date.now()) ?? null;
   }
 
-  function createSession(eventId, role, personId = null) {
+  async function createSession(sql, eventId, role, personId = null) {
     const key = token();
-    run('DELETE FROM sessions WHERE expires <= ?', Date.now());
-    run('INSERT INTO sessions VALUES (?,?,?,?,?)', digest(key), eventId, role, personId, Date.now() + 30 * 86400000);
+    await sql.run('DELETE FROM sessions WHERE event_id=$1 AND expires <= $2', eventId, Date.now());
+    await sql.run('INSERT INTO sessions VALUES ($1,$2,$3,$4,$5)', digest(key), eventId, role, personId, Date.now() + 30 * 86400000);
     return key;
   }
 
-  function requireRole(eventId, role, key) {
-    const auth = session(eventId, role, key);
+  async function requireRole(sql, eventId, role, key) {
+    const auth = await session(sql, eventId, role, key);
     if (!auth) throw new Problem(403, 'Open your private access link first.');
     return auth;
   }
@@ -110,14 +112,14 @@ export function openStore(filename) {
   ];
 
   return {
-    close: () => db.close(),
+    close: () => pool.end(),
     create(data) {
       const values = settings(data);
       if (Date.parse(values[2]) <= Date.now()) throw new Problem(400, 'Choose a future sign-up deadline.');
-      return transaction(() => {
+      return transaction(pool, async sql => {
         const eventId = id(), access = token();
-        run('INSERT INTO events (id,name,budget,deadline,exchange_date,manager_key) VALUES (?,?,?,?,?,?)', eventId, ...values, digest(access));
-        return { eventId, access, session: createSession(eventId, 'manager') };
+        await sql.run('INSERT INTO events (id,name,budget,deadline,exchange_date,manager_key) VALUES ($1,$2,$3,$4,$5,$6)', eventId, ...values, digest(access));
+        return { eventId, access, session: await createSession(sql, eventId, 'manager') };
       });
     },
     exchange(eventId, data) {
@@ -125,62 +127,66 @@ export function openStore(filename) {
       if (!['manager', 'person'].includes(role) || typeof data.access !== 'string' || !/^[\w-]{43}$/.test(data.access)) {
         throw new Problem(403, 'This private link is invalid.');
       }
-      return transaction(() => {
+      return transaction(pool, async sql => {
+        await event(sql, eventId, true);
         const key = digest(data.access);
         const match = role === 'manager'
-          ? get('SELECT id FROM events WHERE id=? AND manager_key=?', eventId, key)
-          : get('SELECT id FROM people WHERE event_id=? AND access_key=?', eventId, key);
+          ? await sql.get('SELECT id FROM events WHERE id=$1 AND manager_key=$2', eventId, key)
+          : await sql.get('SELECT id FROM people WHERE event_id=$1 AND access_key=$2', eventId, key);
         if (!match) throw new Problem(403, 'This private link is invalid or has been revoked.');
-        return { role, session: createSession(eventId, role, role === 'person' ? match.id : null) };
+        return { role, session: await createSession(sql, eventId, role, role === 'person' ? match.id : null) };
       });
     },
     read(eventId, keys) {
-      const info = event(eventId);
-      const manager = !!session(eventId, 'manager', keys.manager);
-      const person = session(eventId, 'person', keys.person);
-      if (!manager && !person) return { event: info, manager, me: null };
-      const roster = all('SELECT id,name,1 AS submitted FROM people WHERE event_id=? ORDER BY rowid', eventId);
-      const me = person && get('SELECT name,wish,note,revealed FROM people WHERE event_id=? AND id=?', eventId, person.person_id);
-      return { event: info, manager, me, roster };
+      return transaction(pool, async sql => {
+        const info = await event(sql, eventId);
+        const manager = !!await session(sql, eventId, 'manager', keys.manager);
+        const person = await session(sql, eventId, 'person', keys.person);
+        if (!manager && !person) return { event: info, manager, me: null };
+        const roster = await sql.all('SELECT id,name,1 AS submitted FROM people WHERE event_id=$1 ORDER BY sort_order', eventId);
+        const me = person && await sql.get('SELECT name,wish,note,revealed FROM people WHERE event_id=$1 AND id=$2', eventId, person.person_id);
+        return { event: info, manager, me, roster };
+      }, 'ISOLATION LEVEL REPEATABLE READ READ ONLY');
     },
     join(eventId, data, key) {
       const values = letter(data);
-      return transaction(() => {
-        const info = event(eventId);
+      return transaction(pool, async sql => {
+        const info = await event(sql, eventId, true);
         if (info.closed || info.drawn) throw new Problem(409, 'Sign-ups are closed.');
-        if (session(eventId, 'person', key)) throw new Problem(409, 'You already have a wish in this event.');
-        if (get('SELECT count(*) AS count FROM people WHERE event_id=?', eventId).count >= 200) {
+        if (await session(sql, eventId, 'person', key)) throw new Problem(409, 'You already have a wish in this event.');
+        if ((await sql.get('SELECT count(*)::integer AS count FROM people WHERE event_id=$1', eventId)).count >= 200) {
           throw new Problem(409, 'This event has reached 200 participants.');
         }
         const personId = id(), access = token();
-        run('INSERT INTO people (event_id,id,name,wish,note,access_key) VALUES (?,?,?,?,?,?)', eventId, personId, ...values, digest(access));
-        return { access, session: createSession(eventId, 'person', personId) };
+        await sql.run('INSERT INTO people (event_id,id,name,wish,note,access_key) VALUES ($1,$2,$3,$4,$5,$6)', eventId, personId, ...values, digest(access));
+        return { access, session: await createSession(sql, eventId, 'person', personId) };
       });
     },
     edit(eventId, data, key) {
       const values = letter(data);
-      return transaction(() => {
-        const person = requireRole(eventId, 'person', key);
-        if (event(eventId).drawn) throw new Problem(409, 'Wishes are locked after the draw.');
-        run('UPDATE people SET name=?,wish=?,note=? WHERE event_id=? AND id=?', ...values, eventId, person.person_id);
+      return transaction(pool, async sql => {
+        const info = await event(sql, eventId, true);
+        const person = await requireRole(sql, eventId, 'person', key);
+        if (info.drawn) throw new Problem(409, 'Wishes are locked after the draw.');
+        await sql.run('UPDATE people SET name=$1,wish=$2,note=$3 WHERE event_id=$4 AND id=$5', ...values, eventId, person.person_id);
         return {};
       });
     },
     manage(eventId, action, data, key) {
-      return transaction(() => {
-        requireRole(eventId, 'manager', key);
-        const info = event(eventId);
+      return transaction(pool, async sql => {
+        const info = await event(sql, eventId, true);
+        await requireRole(sql, eventId, 'manager', key);
         if (info.drawn) throw new Problem(409, 'The draw has already been saved.');
-        if (action === 'close') run('UPDATE events SET closed=1 WHERE id=?', eventId);
+        if (action === 'close') await sql.run('UPDATE events SET closed=1 WHERE id=$1', eventId);
         if (action === 'settings') {
-          run('UPDATE events SET name=?,budget=?,deadline=?,exchange_date=? WHERE id=?', ...settings(data), eventId);
+          await sql.run('UPDATE events SET name=$1,budget=$2,deadline=$3,exchange_date=$4 WHERE id=$5', ...settings(data), eventId);
         }
         if (action === 'remove') {
-          const removed = run('DELETE FROM people WHERE event_id=? AND id=?', eventId, String(data.id ?? ''));
-          if (!removed.changes) throw new Problem(404, 'Participant not found.');
+          const removed = await sql.run('DELETE FROM people WHERE event_id=$1 AND id=$2', eventId, String(data.id ?? ''));
+          if (!removed.rowCount) throw new Problem(404, 'Participant not found.');
         }
         if (action === 'draw') {
-          const givers = all('SELECT id FROM people WHERE event_id=?', eventId).map(person => person.id);
+          const givers = (await sql.all('SELECT id FROM people WHERE event_id=$1', eventId)).map(person => person.id);
           if (givers.length < 2) throw new Problem(409, 'At least two participants are needed.');
           const recipients = givers.slice();
           do {
@@ -189,23 +195,24 @@ export function openStore(filename) {
               [recipients[i], recipients[j]] = [recipients[j], recipients[i]];
             }
           } while (recipients.some((recipient, i) => recipient === givers[i]));
-          givers.forEach((giver, i) => run('INSERT INTO matches VALUES (?,?,?)', eventId, giver, recipients[i]));
-          run('UPDATE events SET closed=1, drawn=1 WHERE id=?', eventId);
+          await sql.run('INSERT INTO matches SELECT $1, giver, recipient FROM unnest($2::text[], $3::text[]) AS pairs(giver, recipient)', eventId, givers, recipients);
+          await sql.run('UPDATE events SET closed=1, drawn=1 WHERE id=$1', eventId);
         }
         return {};
       });
     },
     result(eventId, key, reveal = false) {
-      return transaction(() => {
-        const person = requireRole(eventId, 'person', key);
-        const own = get('SELECT revealed FROM people WHERE event_id=? AND id=?', eventId, person.person_id);
+      return transaction(pool, async sql => {
+        await event(sql, eventId, true);
+        const person = await requireRole(sql, eventId, 'person', key);
+        const own = await sql.get('SELECT revealed FROM people WHERE event_id=$1 AND id=$2', eventId, person.person_id);
         if (!reveal && !own.revealed) throw new Problem(409, 'Open your gift first.');
-        const result = get(`
+        const result = await sql.get(`
           SELECT p.name,p.wish,p.note FROM matches m
           JOIN people p ON p.event_id=m.event_id AND p.id=m.recipient
-          WHERE m.event_id=? AND m.giver=?`, eventId, person.person_id);
+          WHERE m.event_id=$1 AND m.giver=$2`, eventId, person.person_id);
         if (!result) throw new Problem(409, 'The draw is not ready yet.');
-        if (reveal && !own.revealed) run('UPDATE people SET revealed=1 WHERE event_id=? AND id=?', eventId, person.person_id);
+        if (reveal && !own.revealed) await sql.run('UPDATE people SET revealed=1 WHERE event_id=$1 AND id=$2', eventId, person.person_id);
         return result;
       });
     }
