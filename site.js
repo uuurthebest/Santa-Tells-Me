@@ -15,6 +15,9 @@ const ornament = '<div class="ornament" aria-hidden="true">✧　✦　✧</div>
 let state;
 let busy = false;
 let pendingPrivateLink = null;
+const personSessionKey = 'santa-person:' + eventId;
+const inviteKey = id => 'santa-invite:' + id;
+const organizerIndex = 'santa-organizer-events';
 
 function show(content, theme = 'green') {
   document.documentElement.dataset.page = theme;
@@ -29,11 +32,19 @@ function show(content, theme = 'green') {
 }
 
 async function api(action, data, path = eventPath + '/api/') {
-  const response = await fetch(path + action, data === undefined ? {} : {
-    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(data)
+  const headers = {};
+  const session = path === eventPath + '/api/' && sessionStorage.getItem(personSessionKey);
+  if (session) headers.Authorization = 'Bearer ' + session;
+  if (data !== undefined) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path + action, data === undefined ? {headers} : {
+    method:'POST', headers, body:JSON.stringify(data)
   });
   const value = await response.json();
-  if (!response.ok) throw new Error(value.error);
+  if (!response.ok) {
+    const error = new Error(value.error);
+    error.status = response.status;
+    throw error;
+  }
   return value;
 }
 
@@ -41,8 +52,9 @@ function privateUrl(role, access) {
   return location.origin + eventPath + '#access=' + role + '.' + access;
 }
 
-function invitationUrl() {
-  return location.origin + eventPath;
+function invitationCard(code) {
+  return `<label class="copy-field">Invitation Code<input readonly value="${escape(code.match(/.{4}/g).join('-'))}"></label>
+    ${button('Copy Invitation Code','copy-invite')}`;
 }
 
 function localDate(date) {
@@ -68,6 +80,44 @@ function welcome() {
     </div><div class="tree-wrap" aria-hidden="true"><span class="spark s1">✧</span><span class="spark s2">✷</span>${tree}</div></section>`);
 }
 
+function organizerIds() {
+  try {
+    const ids = JSON.parse(localStorage.getItem(organizerIndex) ?? '[]');
+    return Array.isArray(ids) ? [...new Set(ids.filter(id => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id)))] : [];
+  } catch {
+    return [];
+  }
+}
+
+function rememberOrganizerEvent() {
+  try {
+    localStorage.setItem(organizerIndex, JSON.stringify([...new Set([eventId, ...organizerIds()])]));
+  } catch {
+    // Private organizer links remain available when browser storage is blocked.
+  }
+}
+
+async function myEvents() {
+  const items = await Promise.all(organizerIds().map(async id => {
+    try {
+      return await api('organizer', undefined, '/e/' + id + '/api/');
+    } catch (error) {
+      if (error.status === 403 || error.status === 404) return null;
+      throw error;
+    }
+  }));
+  const events = items.filter(Boolean);
+  show(`<section class="card result">${ornament}<h1>My Events</h1>
+    ${events.length ? `<ul class="my-events">${events.map(event => `
+      <li><bdi>${escape(event.name)}</bdi>
+        <span>${dateLabel(event.exchange_date)} · ${event.drawn ? 'Draw ready' : event.closed ? 'Sign-ups closed' : 'Sign-ups open'}</span>
+        ${link('Manage Event', '/e/' + event.id + '#manage')}</li>`).join('')}</ul>`
+      : '<p>No managed events on this browser yet.</p>'}
+    <p>To add an existing event, open its Private Organizer Link in this browser.</p>
+    ${link('Create an Event', '#create', true)}
+    </section>`);
+}
+
 function eventForm(event) {
   const now = new Date();
   const year = now.getFullYear() + (now > new Date(now.getFullYear(),11,26,23,59) ? 1 : 0);
@@ -87,8 +137,8 @@ function eventForm(event) {
 
 function joinForm() {
   show(`<section class="card letter"><div class="letter-heading">${ornament}<h1>Join the Exchange</h1></div>
-    <form data-form="open"><label>Invitation Link<input name="invite" type="url" required placeholder="https://…"></label>
-    <button class="button primary" type="submit">Open Invitation</button></form></section>`);
+    <form data-form="open"><label>Invitation Code<input name="code" required maxlength="24" autocapitalize="characters" autocomplete="off" spellcheck="false"></label>
+    <button class="button primary" type="submit">Find Event</button></form></section>`);
 }
 
 function wishForm(edit = false) {
@@ -96,11 +146,11 @@ function wishForm(edit = false) {
   show(`<section class="card letter"><div class="letter-heading"><h1>Dear Santa...</h1>
     <p class="slogan">${escape(state.event.name)}</p><img class="envelope" src="/assets/envelope.svg" alt=""></div>
     <form data-form="${edit ? 'edit' : 'join'}">
-      <label>Your Name <span aria-hidden="true">*</span><input name="name" placeholder="e.g. Emma or 小雨" maxlength="60" required value="${escape(own.name)}"></label>
+      <label>Your Name <span aria-hidden="true">*</span><input name="name" maxlength="60" required value="${escape(own.name)}"></label>
       <label>Christmas Wish <span aria-hidden="true">*</span><textarea name="wish" rows="3" maxlength="500" required>${escape(own.wish)}</textarea></label>
       <label>A Little Note <small>optional</small><textarea name="note" rows="2" maxlength="500">${escape(own.note)}</textarea></label>
       <button class="button primary" type="submit">${edit ? 'Save My Wish' : 'Send My Wish'}</button>
-      ${edit ? link('Back to Event',eventPath) : ''}
+      ${edit ? link('Back to Event','#mine') : ''}
     </form></section>`, 'wish');
 }
 
@@ -110,6 +160,7 @@ function keyCard() {
     <p class="slogan">${role === 'person' ? 'Your wish is on its way to the North Pole!' : 'Save your private organizer link.'}</p>
     ${role === 'person' ? `<p>Signed, <bdi>${escape(state.me.name)}</bdi></p>` : ''}
     ${details(state.event)}
+    ${role === 'manager' ? invitationCard(state.inviteCode) : ''}
     <label class="copy-field">Private ${role === 'person' ? 'Access' : 'Organizer'} Link
       <input readonly id="private-link" value="${escape(pendingPrivateLink.url)}"></label>
     <p>Keep this link private. Use it to return from another device.</p>
@@ -134,7 +185,7 @@ function waiting(manager) {
     ${!manager ? "<p>Your wish is on its way to the North Pole!</p>" : ''}
     ${details(event)}<p class="draw-status">${status}</p>${roster(manager)}
     <div class="action-row">
-      ${manager ? `${button('Copy Invitation','copy-invite')}
+      ${manager ? `${invitationCard(state.inviteCode)}
         ${!event.drawn ? link('Event Settings','#settings') : ''}
         ${!event.closed ? button('Close Sign-ups','close') : ''}
         ${!event.drawn ? button('Start the Draw','draw',true) : ''}
@@ -166,18 +217,35 @@ function result(match) {
 async function render() {
   const hash = location.hash.slice(1);
   if (!eventId) {
-    if (hash === 'create') eventForm();
+    if (hash === 'events') await myEvents();
+    else if (hash === 'create') eventForm();
     else if (hash === 'join') joinForm();
     else welcome();
     return;
   }
+  if (hash === 'signup') {
+    const code = sessionStorage.getItem(inviteKey(eventId));
+    if (!code) return joinForm();
+    state = await api('invitation', {code}, '/api/');
+    if (state.event.id !== eventId || state.event.closed) throw new Error('Sign-ups are closed or the invitation code is invalid.');
+    return wishForm();
+  }
+  if (!hash) return joinForm();
   if (hash.startsWith('access=')) {
     const [role, access] = hash.slice(7).split('.');
     history.replaceState(null,'',eventPath);
-    await api('access',{role,access});
-    if (role === 'manager') history.replaceState(null,'',eventPath + '#manage');
+    const unlocked = await api('access',{role,access});
+    if (unlocked.role === 'person') sessionStorage.setItem(personSessionKey,unlocked.session);
+    history.replaceState(null,'',eventPath + (unlocked.role === 'manager' ? '#manage' : '#mine'));
   }
   state = await api('state');
+  if (state.manager) {
+    rememberOrganizerEvent();
+    if (pendingPrivateLink?.role === 'manager' || location.hash === '#manage' || (!state.me && location.hash !== '#join')) {
+      const organizer = await api('organizer');
+      state.inviteCode = organizer.inviteCode;
+    }
+  }
   const page = location.hash.slice(1);
   if (pendingPrivateLink) keyCard();
   else if (state.manager && page === 'settings' && !state.event.drawn) eventForm(state.event);
@@ -186,7 +254,8 @@ async function render() {
   else if (state.me && state.event.drawn && state.me.revealed) result(await api('result'));
   else if (state.me && state.event.drawn) drawPage();
   else if (state.me) waiting(false);
-  else if (!state.event.closed) wishForm();
+  else if (state.manager && page === 'join' && !state.event.closed) wishForm();
+  else if (!state.event.closed) show(`<section class="card result">${ornament}<h1>Open your private link</h1><p>Use your Private Access Link to return to your own wish.</p>${link('Join with a code','/#join')}</section>`);
   else show(`<section class="card result">${ornament}<h1>Sign-ups are closed</h1><p>${escape(state.event.name)}</p>
     ${details(state.event)}<p>Already joined? Open your private access link.</p></section>`);
 }
@@ -231,9 +300,14 @@ screen.addEventListener('submit', event => {
   const action = form.dataset.form;
   run(async () => {
     if (action === 'open') {
-      const url = new URL(data.invite);
-      if (url.origin !== location.origin || !/^\/e\/[a-f0-9]{24}\/?$/.test(url.pathname)) throw new Error('Enter an invitation link for this website.');
-      location.assign(url.pathname.replace(/\/$/,''));
+      const {event} = await api('invitation',{code:data.code},'/api/');
+      if (event.closed) throw new Error('Sign-ups are closed.');
+      sessionStorage.setItem(inviteKey(event.id),data.code);
+      const target = '/e/' + event.id + '#signup';
+      if (eventId === event.id) {
+        history.replaceState(null,'',target);
+        await render();
+      } else location.assign(target);
       return;
     }
     if (action === 'create' || action === 'settings') data.deadline = new Date(data.deadline).toISOString();
@@ -242,15 +316,18 @@ screen.addEventListener('submit', event => {
       location.assign(location.origin + '/e/' + created.eventId + '#created=' + created.access);
       return;
     }
+    if (action === 'join' && location.hash === '#signup') data.code = sessionStorage.getItem(inviteKey(eventId));
     const saved = await api(action,data);
     if (action === 'join') {
+      sessionStorage.setItem(personSessionKey,saved.session);
+      sessionStorage.removeItem(inviteKey(eventId));
       pendingPrivateLink = {role:'person', url:privateUrl('person',saved.access)};
       if (!reducedMotion.matches) {
         form.closest('.letter').querySelector('.envelope').classList.add('seal');
         await new Promise(resolve => setTimeout(resolve,650));
       }
     }
-    history.replaceState(null,'',eventPath + (action === 'settings' ? '#manage' : ''));
+    history.replaceState(null,'',eventPath + (action === 'settings' ? '#manage' : '#mine'));
     await render();
   },event.submitter);
 });
@@ -260,7 +337,7 @@ screen.addEventListener('click', event => {
   if (!control) return;
   run(async () => {
     const action = control.dataset.action;
-    if (action === 'copy-invite') return copy(invitationUrl());
+    if (action === 'copy-invite') return copy(state.inviteCode.match(/.{4}/g).join('-'));
     if (action === 'copy-private') return copy(pendingPrivateLink.url);
     if (action === 'continue') {
       const role = pendingPrivateLink.role;

@@ -137,6 +137,23 @@ export function openStore(pool) {
         return { role, session: await createSession(sql, eventId, role, role === 'person' ? match.id : null) };
       });
     },
+    invitation(data) {
+      return transaction(pool, async sql => {
+        const code = typeof data.code === 'string' ? data.code.trim().toUpperCase().replace(/[ -]/g, '') : '';
+        if (!/^[A-F0-9]{16}$/.test(code)) throw new Problem(404, 'Invitation code not found.');
+        const row = await sql.get('SELECT id FROM events WHERE invite_code=$1', code);
+        if (!row) throw new Problem(404, 'Invitation code not found.');
+        return { event: await event(sql, row.id) };
+      }, 'READ ONLY');
+    },
+    organizer(eventId, key) {
+      return transaction(pool, async sql => {
+        await requireRole(sql, eventId, 'manager', key);
+        const info = await event(sql, eventId);
+        const row = await sql.get('SELECT invite_code FROM events WHERE id=$1', eventId);
+        return { ...info, inviteCode: row.invite_code };
+      }, 'READ ONLY');
+    },
     read(eventId, keys) {
       return transaction(pool, async sql => {
         const info = await event(sql, eventId);
@@ -148,11 +165,16 @@ export function openStore(pool) {
         return { event: info, manager, me, roster };
       }, 'ISOLATION LEVEL REPEATABLE READ READ ONLY');
     },
-    join(eventId, data, key) {
+    join(eventId, data, key, managerKey) {
       const values = letter(data);
       return transaction(pool, async sql => {
         const info = await event(sql, eventId, true);
         if (info.closed || info.drawn) throw new Problem(409, 'Sign-ups are closed.');
+        const code = typeof data.code === 'string' ? data.code.trim().toUpperCase().replace(/[ -]/g, '') : '';
+        const invite = code && await sql.get('SELECT 1 FROM events WHERE id=$1 AND invite_code=$2', eventId, code);
+        if (!invite && !await session(sql, eventId, 'manager', managerKey)) {
+          throw new Problem(403, 'Enter the invitation code first.');
+        }
         if (await session(sql, eventId, 'person', key)) throw new Problem(409, 'You already have a wish in this event.');
         if ((await sql.get('SELECT count(*)::integer AS count FROM people WHERE event_id=$1', eventId)).count >= 200) {
           throw new Problem(409, 'This event has reached 200 participants.');

@@ -65,6 +65,7 @@ export function handler(store, { origin, secure = false } = {}) {
         response.setHeader('Set-Cookie', 'santa_' + role + '=' + key + '; Path=/e/' + eventId +
           '; Max-Age=2592000; HttpOnly; SameSite=Strict' + (secure ? '; Secure' : ''));
       }
+      if (method === 'POST' && path === '/api/invitation') return send(200,await store.invitation(await json(request)));
       if (method === 'POST' && path === '/api/events') {
         const {eventId, access, session} = await store.create(await json(request));
         issue(eventId,'manager',session);
@@ -73,20 +74,20 @@ export function handler(store, { origin, secure = false } = {}) {
       if (!route?.[2]) throw new Problem(404,'Page not found.');
       const [,eventId,action] = route;
       const cookies = Object.fromEntries((request.headers.cookie ?? '').split(';').map(value => value.trim().split('=')));
-      const keys = { manager: cookies.santa_manager, person: cookies.santa_person };
+      const keys = { manager: cookies.santa_manager, person: /^Bearer ([\w-]{43})$/.exec(request.headers.authorization ?? '')?.[1] };
+      if (method === 'GET' && action === 'organizer') return send(200,await store.organizer(eventId,keys.manager));
       if (method === 'GET' && action === 'state') return send(200,await store.read(eventId,keys));
       if (method === 'GET' && action === 'result') return send(200,await store.result(eventId,keys.person));
       if (method !== 'POST') throw new Problem(404,'Page not found.');
       const data = await json(request);
       if (action === 'access') {
         const {role,session} = await store.exchange(eventId,data);
-        issue(eventId,role,session);
-        return send(200,{role});
+        if (role === 'manager') issue(eventId,role,session);
+        return send(200,role === 'person' ? {role,session} : {role});
       }
       if (action === 'join') {
-        const {access,session} = await store.join(eventId,data,keys.person);
-        issue(eventId,'person',session);
-        return send(201,{access});
+        const {access,session} = await store.join(eventId,data,keys.person,keys.manager);
+        return send(201,{access,session});
       }
       if (action === 'edit') return send(200,await store.edit(eventId,data,keys.person));
       if (action === 'reveal') return send(200,await store.result(eventId,keys.person,true));

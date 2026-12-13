@@ -11,9 +11,12 @@ const skip = testUrl ? false : 'Set TEST_DATABASE_URL to a disposable PostgreSQL
 
 function client(dispatch) {
   const cookies = new Map();
+  const sessions = new Map();
   return async (url, {data, cookie, requestOrigin = origin} = {}) => {
     const request = Readable.from(data === undefined ? [] : [Buffer.from(JSON.stringify(data))]);
+    const eventId = url.split('/')[2];
     Object.assign(request,{url,method:data === undefined ? 'GET' : 'POST',headers:{
+      authorization: sessions.has(eventId) ? 'Bearer ' + sessions.get(eventId) : undefined,
       origin:requestOrigin, host:'santa.example','content-type':'application/json',
       cookie:cookie ?? [...cookies.values()].filter(record => url.startsWith(record.path + '/')).map(record => record.value).join('; ')
     }});
@@ -33,6 +36,7 @@ function client(dispatch) {
       cookies.set(path + '/' + value.split('=')[0],{path:path.slice(5),value});
       assert.match(headers['set-cookie'], /HttpOnly; SameSite=Strict; Secure/);
     }
+    if (body?.session) sessions.set(eventId,body.session);
     return {status,body,headers};
   };
 }
@@ -61,25 +65,44 @@ test('five separate participants, role isolation, and results through reopen and
     assert.equal(replies.status,201);
     const {eventId,access:managerLink} = replies.body;
     const URL = eventApi(eventId);
+    const code = (await organizer(URL('organizer'))).body.inviteCode;
     assert.equal((await organizerPhone(URL('access'),{data:{role:'manager',access:managerLink}})).status,200);
     assert.equal((await stranger(URL('state'))).body.roster,undefined);
     assert.equal((await stranger(URL('draw'),{data:{}})).status,403);
     assert.equal((await organizer(URL('draw'),{data:{}})).status,409);
     assert.equal((await organizer(URL('close'),{data:{},requestOrigin:'https://other.example'})).status,403);
+    const found = await stranger('/api/invitation',{data:{code:code.toLowerCase().match(/.{4}/g).join('-')}});
+    assert.equal(found.body.event.id,eventId);
+    assert.equal(found.body.event.inviteCode,undefined);
+    assert.equal((await stranger(URL('join'),{data:wishes[0]})).status,403);
+    assert.equal((await stranger('/api/invitation',{data:{code:'invalid'}})).status,404);
     const people = [organizer,...names.slice(1).map(connect)];
     const credentials = [];
+    const legacyCookies = [];
     for (const [index,person] of people.entries()) {
-      const joined = await person(URL('join'),{data:wishes[index]});
+      const joined = await person(URL('join'),{data:{...wishes[index],code}});
       assert.equal(joined.status,201);
       credentials.push(joined.body.access);
+      legacyCookies.push('santa_person=' + joined.body.session);
       assert.equal((await person(URL('state'))).body.me.name,names[index]);
     }
     assert.equal((await organizer(URL('join'),{data:wishes[0]})).status,409);
+    assert.equal((await stranger(URL('state'),{cookie:legacyCookies[0]})).body.me,null);
+    assert.equal((await stranger(URL('edit'),{cookie:legacyCookies[0],data:wishes[1]})).status,403);
+    assert.equal((await organizerPhone(URL('edit'),{data:{...wishes[1],code}})).status,403);
+    assert.equal((await people[1](URL('state'))).body.me.wish,wishes[1].wish);
+    assert.doesNotMatch(JSON.stringify((await people[1](URL('state'))).body),new RegExp(wishes[0].wish));
     assert.equal((await people[1](URL('edit'),{data:{...wishes[1],note:'Blue'}})).status,200);
     assert.equal((await organizer(URL('settings'),{data:settings('December Club')})).status,200);
     const managed = await organizerPhone(URL('state'));
     assert.equal(managed.body.manager,true);
     assert.equal(managed.body.me,null);
+    const summary = await organizerPhone(URL('organizer'));
+    assert.equal(summary.status,200);
+    assert.equal(summary.body.name,'December Club');
+    assert.deepEqual(Object.keys(summary.body).sort(),['budget','closed','deadline','drawn','exchange_date','id','inviteCode','name']);
+    assert.equal((await people[1](URL('organizer'))).status,403);
+    assert.equal((await stranger(URL('organizer'))).status,403);
     assert.deepEqual(managed.body.roster.map(person=>person.name),names);
     assert.ok(managed.body.roster.every(person=>person.submitted === 1));
     assert.doesNotMatch(JSON.stringify(managed.body),/PRIVATE_WISH|Linen|Blue|recipient/);
@@ -130,7 +153,10 @@ test('five separate participants, role isolation, and results through reopen and
     assert.equal((await organizerPhone(otherURL('settings'),{data:settings('Wrong event')})).status,403);
     assert.equal((await organizer(otherURL('result'))).status,403);
     const guest = connect();
-    const joined = await guest(otherURL('join'),{data:wishes[1]});
+    assert.equal((await guest(otherURL('join'),{data:{...wishes[1],code}})).status,403);
+    const otherCode = (await organizer(otherURL('organizer'))).body.inviteCode;
+    const joined = await guest(otherURL('join'),{data:{...wishes[1],code:otherCode}});
+    assert.equal(joined.status,201);
     const guestId = (await organizer(otherURL('state'))).body.roster[0].id;
     assert.equal((await organizer(otherURL('remove'),{data:{id:guestId}})).status,200);
     assert.equal((await guest(otherURL('result'))).status,403);
@@ -150,8 +176,9 @@ test('exactly two participants swap gifts and a deadline blocks further joins', 
   try {
     const {body:{eventId}} = await admin('/api/events',{data:settings('Pair')});
     const URL = eventApi(eventId);
-    await a(URL('join'),{data:{name:'小雪',wish:'Scarf'}});
-    await b(URL('join'),{data:{name:'Luke',wish:'Mittens'}});
+    const code = (await admin(URL('organizer'))).body.inviteCode;
+    await a(URL('join'),{data:{name:'小雪',wish:'Scarf',code}});
+    await b(URL('join'),{data:{name:'Luke',wish:'Mittens',code}});
     const past = {...settings('Pair'),deadline:new Date(0).toISOString()};
     assert.equal((await admin(URL('settings'),{data:past})).status,200);
     assert.equal((await client(dispatch)(URL('join'),{data:{name:'Third',wish:'Book'}})).status,409);

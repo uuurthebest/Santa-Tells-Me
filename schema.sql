@@ -37,3 +37,8 @@ ALTER TABLE matches ENABLE ROW LEVEL SECURITY;
 ALTER TABLE sessions ENABLE ROW LEVEL SECURITY;
 REVOKE ALL ON ALL TABLES IN SCHEMA santa_private FROM PUBLIC;
 REVOKE ALL ON ALL SEQUENCES IN SCHEMA santa_private FROM PUBLIC;
+
+ALTER TABLE events ADD COLUMN IF NOT EXISTS invite_code text
+  DEFAULT upper(left(replace(gen_random_uuid()::text, '-', ''), 16));
+ALTER TABLE events ALTER COLUMN invite_code SET NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS santa_invite_code ON events(invite_code);
