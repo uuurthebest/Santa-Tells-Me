@@ -74,19 +74,24 @@ export function handler(store, { origin, secure = false } = {}) {
       if (!route?.[2]) throw new Problem(404,'Page not found.');
       const [,eventId,action] = route;
       const cookies = Object.fromEntries((request.headers.cookie ?? '').split(';').map(value => value.trim().split('=')));
-      const keys = { manager: cookies.santa_manager, person: /^Bearer ([\w-]{43})$/.exec(request.headers.authorization ?? '')?.[1] };
+      const bearer = /^Bearer ([\w-]{43})$/.exec(request.headers.authorization ?? '')?.[1];
+      const remembered = request.headers['x-santa-participant'] === '1' && action !== 'join'
+        ? cookies.santa_participant_v2 : undefined;
+      const keys = { manager: cookies.santa_manager, person: bearer ?? remembered };
       if (method === 'GET' && action === 'organizer') return send(200,await store.organizer(eventId,keys.manager));
+      if (method === 'GET' && action === 'participant') return send(200,await store.participant(eventId,keys.person));
       if (method === 'GET' && action === 'state') return send(200,await store.read(eventId,keys));
       if (method === 'GET' && action === 'result') return send(200,await store.result(eventId,keys.person));
       if (method !== 'POST') throw new Problem(404,'Page not found.');
       const data = await json(request);
       if (action === 'access') {
         const {role,session} = await store.exchange(eventId,data);
-        if (role === 'manager') issue(eventId,role,session);
+        issue(eventId,role === 'person' ? 'participant_v2' : role,session);
         return send(200,role === 'person' ? {role,session} : {role});
       }
       if (action === 'join') {
         const {access,session} = await store.join(eventId,data,keys.person,keys.manager);
+        issue(eventId,'participant_v2',session);
         return send(201,{access,session});
       }
       if (action === 'edit') return send(200,await store.edit(eventId,data,keys.person));

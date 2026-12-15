@@ -12,10 +12,11 @@ const skip = testUrl ? false : 'Set TEST_DATABASE_URL to a disposable PostgreSQL
 function client(dispatch) {
   const cookies = new Map();
   const sessions = new Map();
-  return async (url, {data, cookie, requestOrigin = origin} = {}) => {
+  return async (url, {data, cookie, useSavedParticipant = false, requestOrigin = origin} = {}) => {
     const request = Readable.from(data === undefined ? [] : [Buffer.from(JSON.stringify(data))]);
     const eventId = url.split('/')[2];
     Object.assign(request,{url,method:data === undefined ? 'GET' : 'POST',headers:{
+      'x-santa-participant': useSavedParticipant ? '1' : undefined,
       authorization: sessions.has(eventId) ? 'Bearer ' + sessions.get(eventId) : undefined,
       origin:requestOrigin, host:'santa.example','content-type':'application/json',
       cookie:cookie ?? [...cookies.values()].filter(record => url.startsWith(record.path + '/')).map(record => record.value).join('; ')
@@ -79,10 +80,12 @@ test('five separate participants, role isolation, and results through reopen and
     const people = [organizer,...names.slice(1).map(connect)];
     const credentials = [];
     const legacyCookies = [];
+    const savedCookies = [];
     for (const [index,person] of people.entries()) {
       const joined = await person(URL('join'),{data:{...wishes[index],code}});
       assert.equal(joined.status,201);
       credentials.push(joined.body.access);
+      savedCookies.push(joined.headers['set-cookie'].split(';')[0]);
       legacyCookies.push('santa_person=' + joined.body.session);
       assert.equal((await person(URL('state'))).body.me.name,names[index]);
     }
@@ -120,19 +123,31 @@ test('five separate participants, role isolation, and results through reopen and
     assert.equal((await organizer(URL('remove'),{data:{id:managed.body.roster[0].id}})).status,409);
     assert.equal((await organizerPhone(URL('result'))).status,403);
 
-    const received = [];
-    for (const [index,person] of people.entries()) {
-      assert.equal((await person(URL('result'))).status,409);
-      const match = await person(URL('reveal'),{data:{id:managed.body.roster[(index+1)%5].id}});
+    assert.equal((await stranger(URL('participant'))).status,403);
+    assert.equal((await organizerPhone(URL('participant'),{useSavedParticipant:true})).status,403);
+    const received = await Promise.all(people.map(async (person,index) => {
+      const returningBrowser = connect();
+      const remembered = {cookie:savedCookies[index],useSavedParticipant:true};
+      assert.equal((await returningBrowser(URL('state'),{cookie:savedCookies[index]})).body.me,null);
+      const listing = await returningBrowser(URL('participant'),remembered);
+      assert.equal(listing.status,200);
+      assert.equal(listing.body.id,eventId);
+      assert.equal(listing.body.drawn,true);
+      assert.equal(listing.body.wish,undefined);
+      assert.equal((await returningBrowser(URL('state'),remembered)).body.me.name,names[index]);
+      assert.equal((await returningBrowser(URL('result'),remembered)).status,409);
+      const match = await returningBrowser(URL('reveal'),{
+        ...remembered, data:{id:managed.body.roster[(index+1)%5].id}
+      });
       assert.equal(match.status,200);
       assert.notEqual(match.body.name,names[index]);
       const recipient = names.indexOf(match.body.name);
       assert.equal(match.body.wish,wishes[recipient].wish);
       assert.equal(match.body.note,recipient === 1 ? 'Blue' : wishes[recipient].note);
       assert.deepEqual(Object.keys(match.body).sort(),['name','note','wish']);
-      received.push(match.body);
       assert.deepEqual((await person(URL('reveal'),{data:{}})).body,match.body);
-    }
+      return match.body;
+    }));
     assert.deepEqual(received.map(match=>match.name).sort(),names.slice().sort());
 
     await store.close();
@@ -140,8 +155,11 @@ test('five separate participants, role isolation, and results through reopen and
     await initialize(pool);
     store = openStore(pool);
     dispatch = handler(store,{origin,secure:true});
+    assert.equal((await stranger(URL('result'),{cookie:savedCookies[1]})).status,403);
     for (const [index,person] of people.entries()) {
       assert.deepEqual((await person(URL('result'))).body,received[index]);
+      const remembered = {cookie:savedCookies[index],useSavedParticipant:true};
+      assert.deepEqual((await connect()(URL('result'),remembered)).body,received[index]);
       const phone = connect();
       assert.equal((await phone(URL('access'),{data:{role:'person',access:credentials[index]}})).status,200);
       assert.deepEqual((await phone(URL('result'))).body,received[index]);

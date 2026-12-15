@@ -154,6 +154,12 @@ export function openStore(pool) {
         return { ...info, inviteCode: row.invite_code };
       }, 'READ ONLY');
     },
+    participant(eventId, key) {
+      return transaction(pool, async sql => {
+        await requireRole(sql, eventId, 'person', key);
+        return event(sql, eventId);
+      }, 'READ ONLY');
+    },
     read(eventId, keys) {
       return transaction(pool, async sql => {
         const info = await event(sql, eventId);
