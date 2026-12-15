@@ -18,6 +18,8 @@ let pendingPrivateLink = null;
 const personSessionKey = 'santa-person:' + eventId;
 const inviteKey = id => 'santa-invite:' + id;
 const organizerIndex = 'santa-organizer-events';
+const participantIndex = 'santa-participant-events';
+const eventIdPattern = /^[a-f0-9]{24}$/;
 
 function show(content, theme = 'green') {
   document.documentElement.dataset.page = theme;
@@ -33,7 +35,12 @@ function show(content, theme = 'green') {
 
 async function api(action, data, path = eventPath + '/api/') {
   const headers = {};
-  const session = path === eventPath + '/api/' && sessionStorage.getItem(personSessionKey);
+  const targetId = /^\/e\/([a-f0-9]{24})\/api\/$/.exec(path)?.[1];
+  const session = targetId && sessionStorage.getItem('santa-person:' + targetId);
+  if (action === 'participant' || (targetId === eventId && targetId &&
+      ['mine','edit','manage','settings'].includes(location.hash.slice(1)))) {
+    headers['X-Santa-Participant'] = '1';
+  }
   if (session) headers.Authorization = 'Bearer ' + session;
   if (data !== undefined) headers['Content-Type'] = 'application/json';
   const response = await fetch(path + action, data === undefined ? {headers} : {
@@ -80,41 +87,54 @@ function welcome() {
     </div><div class="tree-wrap" aria-hidden="true"><span class="spark s1">✧</span><span class="spark s2">✷</span>${tree}</div></section>`);
 }
 
-function organizerIds() {
+function storedIds(index) {
   try {
-    const ids = JSON.parse(localStorage.getItem(organizerIndex) ?? '[]');
-    return Array.isArray(ids) ? [...new Set(ids.filter(id => typeof id === 'string' && /^[a-f0-9]{24}$/.test(id)))] : [];
+    const ids = JSON.parse(localStorage.getItem(index) ?? '[]');
+    return Array.isArray(ids) ? [...new Set(ids.filter(id => typeof id === 'string' && eventIdPattern.test(id)))] : [];
   } catch {
     return [];
   }
 }
 
-function rememberOrganizerEvent() {
+function rememberEvent(index) {
   try {
-    localStorage.setItem(organizerIndex, JSON.stringify([...new Set([eventId, ...organizerIds()])]));
+    localStorage.setItem(index, JSON.stringify([...new Set([eventId, ...storedIds(index)])]));
   } catch {
-    // Private organizer links remain available when browser storage is blocked.
+    // Private access links remain available when browser storage is blocked.
   }
 }
 
 async function myEvents() {
-  const items = await Promise.all(organizerIds().map(async id => {
+  const sessionIds = Object.keys(sessionStorage).filter(key => key.startsWith('santa-person:'))
+    .map(key => key.slice('santa-person:'.length)).filter(id => eventIdPattern.test(id));
+  const groups = [
+    {role:'organizer', ids:storedIds(organizerIndex)},
+    {role:'participant', ids:[...new Set([...storedIds(participantIndex), ...sessionIds])]}
+  ];
+  const events = new Map();
+  const entries = await Promise.all(groups.flatMap(({role,ids}) => ids.map(async id => {
     try {
-      return await api('organizer', undefined, '/e/' + id + '/api/');
+      const event = await api(role, undefined, '/e/' + id + '/api/');
+      return {event,role};
     } catch (error) {
       if (error.status === 403 || error.status === 404) return null;
       throw error;
     }
-  }));
-  const events = items.filter(Boolean);
+  })));
+  for (const entry of entries.filter(Boolean)) {
+    const {event,role} = entry;
+    events.set(event.id,{...events.get(event.id), ...event, [role]:true});
+  }
   show(`<section class="card result">${ornament}<h1>My Events</h1>
-    ${events.length ? `<ul class="my-events">${events.map(event => `
+    ${events.size ? `<ul class="my-events">${[...events.values()].map(event => `
       <li><bdi>${escape(event.name)}</bdi>
         <span>${dateLabel(event.exchange_date)} · ${event.drawn ? 'Draw ready' : event.closed ? 'Sign-ups closed' : 'Sign-ups open'}</span>
-        ${link('Manage Event', '/e/' + event.id + '#manage')}</li>`).join('')}</ul>`
-      : '<p>No managed events on this browser yet.</p>'}
-    <p>To add an existing event, open its Private Organizer Link in this browser.</p>
-    ${link('Create an Event', '#create', true)}
+        <div class="action-row">
+          ${event.participant ? link(event.drawn ? 'View My Draw' : 'Open My Event', '/e/' + event.id + '#mine', true) : ''}
+          ${event.organizer ? link('Manage Event', '/e/' + event.id + '#manage') : ''}
+        </div></li>`).join('')}</ul>`
+      : '<p>No events on this browser yet.</p>'}
+    <p>To restore an event, open your Private Access Link or Private Organizer Link in this browser.</p>
     </section>`);
 }
 
@@ -189,7 +209,7 @@ function waiting(manager) {
         ${!event.drawn ? link('Event Settings','#settings') : ''}
         ${!event.closed ? button('Close Sign-ups','close') : ''}
         ${!event.drawn ? button('Start the Draw','draw',true) : ''}
-        ${state.me ? link('My Santa Page','#mine') : !event.closed ? link('Join as a Participant','#join') : ''}`
+        ${state.me ? link(event.drawn ? 'View My Draw' : 'My Santa Page','#mine') : !event.closed ? link('Join as a Participant','#join') : ''}`
       : `${!event.drawn ? link('Edit My Wish','#edit') : link('Open My Gift','#mine',true)}
         ${state.manager ? link('Manage Event','#manage') : ''}`}
     </div></div></section>`);
@@ -239,8 +259,9 @@ async function render() {
     history.replaceState(null,'',eventPath + (unlocked.role === 'manager' ? '#manage' : '#mine'));
   }
   state = await api('state');
+  if (state.me) rememberEvent(participantIndex);
   if (state.manager) {
-    rememberOrganizerEvent();
+    rememberEvent(organizerIndex);
     if (pendingPrivateLink?.role === 'manager' || location.hash === '#manage' || (!state.me && location.hash !== '#join')) {
       const organizer = await api('organizer');
       state.inviteCode = organizer.inviteCode;
@@ -249,13 +270,13 @@ async function render() {
   const page = location.hash.slice(1);
   if (pendingPrivateLink) keyCard();
   else if (state.manager && page === 'settings' && !state.event.drawn) eventForm(state.event);
-  else if (state.manager && (page === 'manage' || (!state.me && page !== 'join'))) waiting(true);
+  else if (state.manager && (page === 'manage' || (!state.me && page !== 'join' && page !== 'mine'))) waiting(true);
   else if (state.me && page === 'edit' && !state.event.drawn) wishForm(true);
   else if (state.me && state.event.drawn && state.me.revealed) result(await api('result'));
   else if (state.me && state.event.drawn) drawPage();
   else if (state.me) waiting(false);
   else if (state.manager && page === 'join' && !state.event.closed) wishForm();
-  else if (!state.event.closed) show(`<section class="card result">${ornament}<h1>Open your private link</h1><p>Use your Private Access Link to return to your own wish.</p>${link('Join with a code','/#join')}</section>`);
+  else if (page === 'mine' || !state.event.closed) show(`<section class="card result">${ornament}<h1>Open your private link</h1><p>Use your Private Access Link to return to your own wish.</p>${link('Join with a code','/#join')}</section>`);
   else show(`<section class="card result">${ornament}<h1>Sign-ups are closed</h1><p>${escape(state.event.name)}</p>
     ${details(state.event)}<p>Already joined? Open your private access link.</p></section>`);
 }
